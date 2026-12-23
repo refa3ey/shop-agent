@@ -30,8 +30,9 @@ CREATE TABLE IF NOT EXISTS orders (
     address    TEXT NOT NULL,
     shipping   INTEGER NOT NULL,
     total      INTEGER NOT NULL,
+    deposit    INTEGER NOT NULL DEFAULT 0,            -- asked before shipping, part of the total
     status     TEXT NOT NULL DEFAULT 'confirmed'
-               CHECK (status IN ('confirmed', 'delivered', 'refused', 'cancelled')),
+               CHECK (status IN ('waiting', 'confirmed', 'delivered', 'refused', 'cancelled')),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

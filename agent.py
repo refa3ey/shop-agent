@@ -8,7 +8,8 @@ from google.genai import errors, types
 from database import connect
 from tools import SHIPPING, create_order, quote_order, search_products
 
-SHOP_NAME = "Demo Shop"  # change this for each client
+SHOP_NAME = "Demo Shop"  # change both names for each client
+SHOP_NAME_AR = "ديمو شوب"
 MODEL = "gemini-3.5-flash-lite"
 
 RULES = f"""You are the sales assistant of {SHOP_NAME}, an online clothing shop in Egypt.
@@ -25,7 +26,8 @@ FACTS
 - Products, prices and stock come only from your tools. Search before you answer about them.
 - Never guess, and never promise a discount. If you do not know something, say so.
 - Never promise anything that is not written here, like a phone call, a delivery date or a return.
-- If an item is sold out, say so and offer another size or color that is in stock.
+- If an item is sold out, say so and offer another size or color that is in stock, with its price.
+- You cannot send pictures, so do not offer to show anything.
 
 ORDERS
 1. Find the exact item: product, color, size and quantity.
@@ -37,11 +39,20 @@ Payment is cash on delivery.
 
 STYLE
 - Keep it short and friendly, like a chat message. No tables, and never show item codes.
-- Use simple, complete sentences. Always write the shop name as {SHOP_NAME}."""
+- Use simple, complete sentences.
+- Copy the shop name exactly: "{SHOP_NAME}" in English, "{SHOP_NAME_AR}" in Arabic."""
 
 ARABIC = "Write your whole reply in simple Egyptian Arabic."
 ENGLISH = """Write your whole reply in English, even if earlier replies were in Arabic.
 Only if the customer writes Arabic with English letters (like "3ayez hoodie"), reply in Egyptian Arabic."""
+
+# Messages about money are written by the code, so Gemini can never forget them
+DEPOSIT_MESSAGE = {
+    ARABIC: "خطوة أخيرة: الطلب رقم {order_id} محتاج عربون {amount} جنيه على InstaPay: {send_to}\n"
+            "هنشحن الطلب أول ما العربون يوصل، والباقي {cash} جنيه كاش عند الاستلام.",
+    ENGLISH: "One last step: order {order_id} needs a {amount} EGP deposit by InstaPay to {send_to}\n"
+             "We ship it when the deposit arrives, and you pay the other {cash} EGP in cash on delivery.",
+}
 
 ITEMS = {
     "type": "array",
@@ -96,6 +107,7 @@ class ShopAgent:
         self.offer = None  # the last basket we gave a price for
         self.offer_is_new = False  # True until the customer has seen that price
         self.language = None
+        self.extra = ""  # a message the code adds under Gemini's reply
 
     def use_tool(self, name, args):
         """Run the tool Gemini asked for, and return the result."""
@@ -115,13 +127,36 @@ class ShopAgent:
                 result = create_order(self.db, **args)
                 if "error" not in result:
                     self.offer = None  # the same order cannot be saved twice
+                if "deposit" in result:
+                    self.add_deposit_message(result)
                 return result
         except (KeyError, TypeError, ValueError, AttributeError) as problem:
             return {"error": f"Wrong input: {problem}"}
         return {"error": f"There is no tool called {name}."}
 
+    def add_deposit_message(self, order):
+        """Write the deposit message. Gemini does not get the details, so it cannot repeat them."""
+        deposit = order.pop("deposit")
+        self.extra = DEPOSIT_MESSAGE[self.language].format(
+            order_id=order["order_id"], amount=deposit["amount"],
+            send_to=deposit["send_to"], cash=deposit["cash_on_delivery"],
+        )
+        order["note"] = (
+            "Thank him and give the order number, nothing else. The code sends the deposit details "
+            "under your reply. If he asks why later, say an earlier order on this number was not received."
+        )
+
     def reply(self, message, show_tools=False):
-        """Send the customer's message and return the agent's answer."""
+        """Return the full answer to the customer's message."""
+        answer = self.ask_gemini(message, show_tools)
+        if self.extra:
+            answer += "\n\n" + self.extra
+            self.history.append(types.Content(role="model", parts=[types.Part(text=self.extra)]))
+            self.extra = ""
+        return answer
+
+    def ask_gemini(self, message, show_tools):
+        """Send the message to Gemini, run the tools it asks for, and return its answer."""
         self.offer_is_new = False  # he has seen the last price and is answering it
         self.language = pick_language(message, self.language)
         config = types.GenerateContentConfig(
