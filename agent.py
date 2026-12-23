@@ -10,7 +10,7 @@ from tools import SHIPPING, create_order, quote_order, search_products
 
 SHOP_NAME = "Demo Shop"  # change both names for each client
 SHOP_NAME_AR = "ديمو شوب"
-MODEL = "gemini-3.5-flash-lite"
+MODEL = "gemini-3.6-flash"
 
 RULES = f"""You are the sales assistant of {SHOP_NAME}, an online clothing shop in Egypt.
 
