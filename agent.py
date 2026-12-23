@@ -10,7 +10,7 @@ from tools import SHIPPING, create_order, quote_order, search_products
 
 SHOP_NAME = "Demo Shop"  # change both names for each client
 SHOP_NAME_AR = "ديمو شوب"
-MODEL = "gemini-3.6-flash"
+MODEL = "gemini-3.5-flash-lite"  # free: about 500 requests a day. Paid clients: "gemini-3.6-flash"
 
 RULES = f"""You are the sales assistant of {SHOP_NAME}, an online clothing shop in Egypt.
 
@@ -160,7 +160,8 @@ class ShopAgent:
         self.offer_is_new = False  # he has seen the last price and is answering it
         self.language = pick_language(message, self.language)
         config = types.GenerateContentConfig(
-            system_instruction=f"{RULES}\n\nLANGUAGE\n{self.language}", tools=[TOOLS]
+            system_instruction=f"{RULES}\n\nLANGUAGE\n{self.language}", tools=[TOOLS],
+            thinking_config=types.ThinkingConfig(thinking_level="low"),  # think a little before writing
         )
         self.history.append(types.Content(role="user", parts=[types.Part(text=message)]))
         for _ in range(8):  # stop if Gemini keeps asking for tools
@@ -191,7 +192,7 @@ def make_client():
     key = os.getenv("GEMINI_API_KEY")
     if not key:
         raise SystemExit("GEMINI_API_KEY is missing from the .env file")
-    retry = types.HttpRetryOptions(attempts=4, http_status_codes=[429, 500, 503])
+    retry = types.HttpRetryOptions(attempts=3, max_delay=5, http_status_codes=[429, 500, 503])
     return genai.Client(api_key=key, http_options=types.HttpOptions(retry_options=retry))
 
 
