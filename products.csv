@@ -1,0 +1,19 @@
+sku,name_en,name_ar,color_en,color_ar,size,price,stock
+HOOD-BLK-M,Basic Hoodie,هودي سادة,black,أسود,M,650,8
+HOOD-BLK-L,Basic Hoodie,هودي سادة,black,أسود,L,650,3
+HOOD-BLK-XL,Basic Hoodie,هودي سادة,black,أسود,XL,650,0
+HOOD-BGE-M,Basic Hoodie,هودي سادة,beige,بيج,M,650,5
+HOOD-BGE-L,Basic Hoodie,هودي سادة,beige,بيج,L,650,1
+TEE-WHT-M,Oversized T-Shirt,تيشيرت أوفرسايز,white,أبيض,M,320,15
+TEE-WHT-L,Oversized T-Shirt,تيشيرت أوفرسايز,white,أبيض,L,320,12
+TEE-WHT-XL,Oversized T-Shirt,تيشيرت أوفرسايز,white,أبيض,XL,320,6
+TEE-BLK-M,Oversized T-Shirt,تيشيرت أوفرسايز,black,أسود,M,320,0
+TEE-BLK-L,Oversized T-Shirt,تيشيرت أوفرسايز,black,أسود,L,320,9
+JEAN-BLU-32,Straight Jeans,بنطلون جينز,blue,أزرق,32,780,4
+JEAN-BLU-34,Straight Jeans,بنطلون جينز,blue,أزرق,34,780,7
+JEAN-BLK-32,Straight Jeans,بنطلون جينز,black,أسود,32,780,2
+JEAN-BLK-34,Straight Jeans,بنطلون جينز,black,أسود,34,780,0
+JACK-GRN-L,Bomber Jacket,جاكيت بومبر,green,أخضر,L,1250,2
+JACK-BLK-L,Bomber Jacket,جاكيت بومبر,black,أسود,L,1250,3
+CAP-BLK-ONE,Cap,كاب,black,أسود,one size,180,20
+CAP-WHT-ONE,Cap,كاب,white,أبيض,one size,180,0
