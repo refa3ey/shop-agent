@@ -57,7 +57,7 @@ class Telegram:
 
     def send(self, chat_id, text, buttons=()):
         extra = {"reply_markup": keyboard(buttons)} if buttons else {}
-        self.call("sendMessage", chat_id=chat_id, text=text, **extra)
+        return self.call("sendMessage", chat_id=chat_id, text=text[:4096], **extra)  # Telegram's limit
 
     def edit(self, chat_id, message_id, text, buttons=()):
         self.call("editMessageText", chat_id=chat_id, message_id=message_id, text=text,
@@ -67,8 +67,8 @@ class Telegram:
 class TelegramAgent(ShopAgent):
     """The same agent, but it remembers its new orders, so we can tell the owner."""
 
-    def __init__(self, client, db):
-        super().__init__(client, db)
+    def __init__(self, client, db, has_owner):
+        super().__init__(client, db, has_owner)
         self.new_orders = []
 
     def use_tool(self, name, args):
@@ -81,8 +81,9 @@ class TelegramAgent(ShopAgent):
 class Chat(threading.Thread):
     """One customer. Each has his own agent, so nobody waits for another customer."""
 
-    def __init__(self, chat_id, telegram, gemini, owner):
+    def __init__(self, chat_id, name, telegram, gemini, owner):
         super().__init__(daemon=True)
+        self.customer = name
         self.owner = owner
         self.chat_id = chat_id
         self.telegram = telegram
@@ -105,7 +106,7 @@ class Chat(threading.Thread):
 
     def run(self):
         db = connect()
-        agent = TelegramAgent(self.gemini, db)
+        agent = TelegramAgent(self.gemini, db, has_owner=bool(self.owner.id))
         while True:
             try:
                 messages = self.next_messages()
@@ -113,6 +114,9 @@ class Chat(threading.Thread):
                 break
             if CLOSE in messages:
                 break
+            if self.owner.has(self.chat_id):  # the owner answers this customer now
+                self.owner.tell(self.chat_id, self.customer, "\n".join(messages))
+                continue
             start, done = time.time(), threading.Event()
             threading.Thread(target=self.keep_typing, args=(done,), daemon=True).start()
             try:
@@ -120,11 +124,17 @@ class Chat(threading.Thread):
                 print(f"Answered in {time.time() - start:.1f} seconds")
             except Exception as problem:  # the bot must keep running for the others
                 print(f"Agent problem: {type(problem).__name__} {getattr(problem, 'code', '')}")
-                answer = PROBLEM
+                answer, agent.extra = agent.extra or PROBLEM, ""
+                if agent.new_orders:  # the order was saved before the problem, so he must not order again
+                    number = agent.new_orders[-1]
+                    answer = f"طلبك اتسجل برقم {number}.\nYour order {number} is saved.\n\n" + answer.replace(PROBLEM, "")
             done.set()
             self.telegram.send(self.chat_id, answer)
             while agent.new_orders:  # also when Gemini failed after saving the order
                 self.owner.new_order(agent.new_orders.pop(0))
+            if agent.needs_owner:
+                self.owner.take_chat(self.chat_id, self.customer, agent.needs_owner, agent.last_messages())
+                agent.needs_owner = ""
         db.close()
 
 
@@ -145,26 +155,34 @@ class Bot:
         if text == "/id":  # the owner needs this number once, for the .env file
             self.telegram.send(chat_id, f"Your Telegram ID: {chat_id}")
             return
-        if chat_id == self.owner.id and self.owner.command(text):
+        if chat_id == self.owner.id and (self.owner.answer(message) or self.owner.command(text)):
             return
+        name = message.get("from", {}).get("first_name", "")
         today = (chat_id, time.strftime("%Y-%m-%d"))
         self.used[today] += 1
         if self.used[today] > DAILY_LIMIT:
             if self.used[today] == DAILY_LIMIT + 1:  # say it once, then stay quiet
                 self.telegram.send(chat_id, TOO_MANY)
         elif text == "/start":  # forget the old chat and begin again
-            if chat_id in self.chats:
-                self.chats.pop(chat_id).inbox.put(CLOSE)
+            self.owner.handoffs.pop(chat_id, None)
+            self.close_chat(chat_id)
             self.telegram.send(chat_id, WELCOME)
+        elif not text and self.owner.has(chat_id):
+            self.owner.tell_file(chat_id, name, message)
         elif not text:
             self.telegram.send(chat_id, TEXT_ONLY)
         elif len(text) > MAX_LENGTH:
             self.telegram.send(chat_id, TOO_LONG)
         else:
             if chat_id not in self.chats or not self.chats[chat_id].is_alive():
-                self.chats[chat_id] = Chat(chat_id, self.telegram, self.gemini, self.owner)
+                self.chats[chat_id] = Chat(chat_id, name, self.telegram, self.gemini, self.owner)
                 self.chats[chat_id].start()
             self.chats[chat_id].inbox.put(text)
+
+    def close_chat(self, chat_id):
+        """The next message of this customer starts a new conversation."""
+        if chat_id in self.chats:
+            self.chats.pop(chat_id).inbox.put(CLOSE)
 
     def run(self):
         after = 0
@@ -179,7 +197,9 @@ class Bot:
                     if "message" in update:
                         self.handle(update["message"])
                     elif "callback_query" in update:
-                        self.owner.press(update["callback_query"])
+                        finished = self.owner.press(update["callback_query"])
+                        if finished:
+                            self.close_chat(finished)
                 except Exception as problem:  # one bad message must not close the shop
                     print(f"Bot problem: {type(problem).__name__}: {problem}")
 

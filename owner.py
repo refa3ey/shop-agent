@@ -1,4 +1,7 @@
-"""The owner's side: new order alerts with buttons, stock, open orders and a weekly report."""
+"""The owner's side: order alerts with buttons, stock, a weekly report, and chats he takes over himself."""
+import re
+import time
+
 from database import connect
 from stock import LOW
 
@@ -21,6 +24,8 @@ STATUS = {
     "cancelled": "🚫 ملغي",
 }
 ASK_FIRST = ("refused", "cancelled")  # these need a second tap, because a mistake is hard to fix
+HANDOFF_TIME = 12 * 60 * 60  # seconds without a message, then the bot answers this customer again
+BOT_IS_BACK = "رجعت معاك 👋 أقدر أساعدك في إيه؟\nI'm back 👋 How can I help you?"
 COMMANDS = {"stock": "اللي خلص واللي قرب يخلص", "orders": "الطلبات المفتوحة", "report": "تقرير آخر 7 أيام"}
 
 
@@ -126,6 +131,7 @@ class Owner:
     def __init__(self, telegram, owner_id):
         self.telegram = telegram
         self.id = owner_id
+        self.handoffs = {}  # customers the owner talks to himself: chat number -> time of the last message
         if self.id:
             self.telegram.call("setMyCommands", scope={"type": "chat", "chat_id": self.id},
                                commands=[{"command": c, "description": d} for c, d in COMMANDS.items()])
@@ -163,13 +169,60 @@ class Owner:
         db.close()
         return True
 
+    # ---------- Chats the owner takes over ----------
+
+    def has(self, chat_id):
+        """True while the owner talks to this customer and the bot stays quiet."""
+        return time.time() - self.handoffs.get(chat_id, 0) < HANDOFF_TIME
+
+    def tell(self, chat_id, name, text):
+        """Show the owner a customer's message. He answers with Telegram's Reply."""
+        self.handoffs[chat_id] = time.time()
+        # The number must come first: answer() reads it to know who gets the reply
+        self.telegram.send(self.id, f"💬 #{chat_id} {name}\n{text}", [[("🤖 رجع البوت", f"release:{chat_id}")]])
+
+    def take_chat(self, chat_id, name, reason, last_messages):
+        self.tell(chat_id, name, f"🙋 العميل محتاجك: {reason}\n\nآخر الكلام:\n{last_messages}\n\n"
+                                 "عشان ترد عليه، اعمل Reply على الرسالة دي. البوت ساكت لحد ما ترجعه.")
+
+    def tell_file(self, chat_id, name, message):
+        self.tell(chat_id, name, "بعت صورة أو ملف 👇 " + message.get("caption", ""))
+        self.telegram.call("copyMessage", chat_id=self.id, from_chat_id=chat_id,
+                           message_id=message["message_id"], caption=f"💬 #{chat_id} {name}")
+
+    def answer(self, message):
+        """Send the owner's Reply to the customer. Returns False if it is not such a reply."""
+        old = message.get("reply_to_message", {})
+        customer = re.match(r"💬 #(\d+)", old.get("text") or old.get("caption") or "")
+        if not customer or not old.get("from", {}).get("is_bot"):
+            return False
+        chat_id = int(customer[1])
+        self.handoffs[chat_id] = time.time()
+        if "text" in message:
+            sent = self.telegram.send(chat_id, "👤 " + message["text"])
+        else:
+            sent = self.telegram.call("copyMessage", chat_id=chat_id, from_chat_id=self.id,
+                                      message_id=message["message_id"])
+        if sent is None:
+            self.telegram.send(self.id, "الرسالة ماوصلتش للعميل. جرب تاني.")
+        return True
+
+    def release(self, chat_id, query):
+        """The owner is finished, so the bot answers this customer again."""
+        if self.handoffs.pop(chat_id, None):
+            self.telegram.send(chat_id, BOT_IS_BACK)
+        self.telegram.call("answerCallbackQuery", callback_query_id=query["id"], text="البوت رجع يرد على العميل")
+
     def press(self, query):
-        """The owner tapped a button under an order."""
+        """The owner tapped a button. Returns the customer's chat number if the bot should start fresh with him."""
         if query["from"]["id"] != self.id or "message" not in query:
             self.telegram.call("answerCallbackQuery", callback_query_id=query["id"])
             return  # only the real owner can change orders
         action, order_id = query["data"].split(":")
         order_id, note = int(order_id), ""
+        if action == "release":
+            self.release(order_id, query)
+            return order_id
         db = connect()
         text, status = order_card(db, order_id)
         if action.startswith("ask_") and action[4:] in MOVES.get(status, ()):

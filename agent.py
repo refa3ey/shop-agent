@@ -42,16 +42,31 @@ STYLE
 - Use simple, complete sentences.
 - Copy the shop name exactly: "{SHOP_NAME}" in English, "{SHOP_NAME_AR}" in Arabic."""
 
+# Only when there is an owner who can answer (Telegram, not the terminal)
+OWNER_RULES = """
+
+THE OWNER
+- Use call_owner when the customer is angry, asks for a real person, has a problem with an order,
+  wants to return, exchange, cancel or change an order, asks where his order is, wants more than
+  10 pieces of an item, or asks something about the shop that you do not know.
+- Do not use it for questions that are not about the shop, or when he only asks for a discount.
+- After you use it, say one short, kind sentence. Do not try to solve the problem yourself."""
+
 ARABIC = "Write your whole reply in simple Egyptian Arabic."
 ENGLISH = """Write your whole reply in English, even if earlier replies were in Arabic.
 Only if the customer writes Arabic with English letters (like "3ayez hoodie"), reply in Egyptian Arabic."""
 
-# Messages about money are written by the code, so Gemini can never forget them
+# Important messages are written by the code, so Gemini can never forget them
 DEPOSIT_MESSAGE = {
     ARABIC: "خطوة أخيرة: الطلب رقم {order_id} محتاج عربون {amount} جنيه على InstaPay: {send_to}\n"
             "هنشحن الطلب أول ما العربون يوصل، والباقي {cash} جنيه كاش عند الاستلام.",
     ENGLISH: "One last step: order {order_id} needs a {amount} EGP deposit by InstaPay to {send_to}\n"
              "We ship it when the deposit arrives, and you pay the other {cash} EGP in cash on delivery.",
+}
+OWNER_MESSAGE = {
+    ARABIC: "بلغت صاحب المحل، وهيرد عليك هنا بنفسه. لو عندك تفاصيل أو صور، ابعتها هنا.",
+    ENGLISH: "I told the shop owner, and he will answer you here himself. "
+             "If you have more details or photos, send them here.",
 }
 
 ITEMS = {
@@ -87,6 +102,12 @@ TOOLS = types.Tool(function_declarations=[
              ["name", "phone", "governorate", "address", "items"]),
 ])
 
+CALL_OWNER = types.Tool(function_declarations=[
+    describe("call_owner", "Pass this chat to the shop owner, a real person.",
+             {"reason": {"type": "string", "description": "What the customer needs, one short sentence in Arabic"}},
+             ["reason"]),
+])
+
 
 def pick_language(message, current):
     """Choose the reply language from the message. Short ones like "L" or "ok" keep the current one."""
@@ -100,9 +121,12 @@ def pick_language(message, current):
 class ShopAgent:
     """One conversation with one customer."""
 
-    def __init__(self, client, db):
+    def __init__(self, client, db, has_owner=False):
         self.client = client
         self.db = db
+        self.rules = RULES + (OWNER_RULES if has_owner else "")
+        self.tools = [TOOLS, CALL_OWNER] if has_owner else [TOOLS]
+        self.needs_owner = ""  # why the owner should take this chat
         self.history = []
         self.offer = None  # the last basket we gave a price for
         self.offer_is_new = False  # True until the customer has seen that price
@@ -112,6 +136,10 @@ class ShopAgent:
     def use_tool(self, name, args):
         """Run the tool Gemini asked for, and return the result."""
         try:
+            if name == "call_owner":
+                self.needs_owner = args["reason"]
+                self.add_extra(OWNER_MESSAGE[self.language])
+                return {"done": "The code tells the customer that the owner will answer him here."}
             if name == "search_products":
                 return {"products": search_products(self.db, **args)}
             basket = (args["governorate"], sorted((i["sku"], int(i["quantity"])) for i in args["items"]))
@@ -134,13 +162,16 @@ class ShopAgent:
             return {"error": f"Wrong input: {problem}"}
         return {"error": f"There is no tool called {name}."}
 
+    def add_extra(self, text):
+        self.extra = f"{self.extra}\n\n{text}".strip()
+
     def add_deposit_message(self, order):
         """Write the deposit message. Gemini does not get the details, so it cannot repeat them."""
         deposit = order.pop("deposit")
-        self.extra = DEPOSIT_MESSAGE[self.language].format(
+        self.add_extra(DEPOSIT_MESSAGE[self.language].format(
             order_id=order["order_id"], amount=deposit["amount"],
             send_to=deposit["send_to"], cash=deposit["cash_on_delivery"],
-        )
+        ))
         order["note"] = (
             "Thank him and give the order number, nothing else. The code sends the deposit details "
             "under your reply. If he asks why later, say an earlier order on this number was not received."
@@ -155,12 +186,21 @@ class ShopAgent:
             self.extra = ""
         return answer
 
+    def last_messages(self, count=6):
+        """The end of the chat, for the owner."""
+        lines = []
+        for content in self.history:
+            text = "".join(part.text for part in content.parts or [] if part.text and not part.thought).strip()
+            if text:
+                lines.append(("العميل: " if content.role == "user" else "البوت: ") + text[:300])
+        return "\n".join(lines[-count:])
+
     def ask_gemini(self, message, show_tools):
         """Send the message to Gemini, run the tools it asks for, and return its answer."""
         self.offer_is_new = False  # he has seen the last price and is answering it
         self.language = pick_language(message, self.language)
         config = types.GenerateContentConfig(
-            system_instruction=f"{RULES}\n\nLANGUAGE\n{self.language}", tools=[TOOLS],
+            system_instruction=f"{self.rules}\n\nLANGUAGE\n{self.language}", tools=self.tools,
             thinking_config=types.ThinkingConfig(thinking_level="low"),  # think a little before writing
         )
         self.history.append(types.Content(role="user", parts=[types.Part(text=message)]))
