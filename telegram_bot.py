@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 
 from agent import SHOP_NAME, SHOP_NAME_AR, ShopAgent, make_client
 from database import connect
+from owner import Owner
 
 FORGET_AFTER = 60 * 60  # seconds without a message, then the chat starts fresh
 DAILY_LIMIT = 60  # messages per customer, so nobody can waste your Gemini quota
@@ -23,8 +24,14 @@ TOO_MANY = "وصلت للحد الأقصى من الرسايل النهارده�
 PROBLEM = "في مشكلة صغيرة عندنا، جرب تاني بعد دقيقة.\nWe have a small problem. Please try again in a minute."
 
 
+def keyboard(rows):
+    """[[(text, data), ...], ...] -> the buttons under a message, the way Telegram wants them."""
+    return {"inline_keyboard": [[{"text": text, "callback_data": data} for text, data in row]
+                                for row in rows if row]}
+
+
 class Telegram:
-    """The three Telegram actions we need."""
+    """The Telegram actions we need."""
 
     def __init__(self, token):
         self.web = httpx.Client(base_url=f"https://api.telegram.org/bot{token}/", timeout=60)
@@ -42,21 +49,41 @@ class Telegram:
         return answer["result"]
 
     def new_messages(self, after):
-        """Wait up to 50 seconds for new messages."""
-        return self.call("getUpdates", offset=after, timeout=50, allowed_updates=["message"])
+        """Wait up to 50 seconds for new messages and button taps."""
+        return self.call("getUpdates", offset=after, timeout=50, allowed_updates=["message", "callback_query"])
 
     def typing(self, chat_id):
         self.call("sendChatAction", chat_id=chat_id, action="typing")
 
-    def send(self, chat_id, text):
-        self.call("sendMessage", chat_id=chat_id, text=text)
+    def send(self, chat_id, text, buttons=()):
+        extra = {"reply_markup": keyboard(buttons)} if buttons else {}
+        self.call("sendMessage", chat_id=chat_id, text=text, **extra)
+
+    def edit(self, chat_id, message_id, text, buttons=()):
+        self.call("editMessageText", chat_id=chat_id, message_id=message_id, text=text,
+                  reply_markup=keyboard(buttons))
+
+
+class TelegramAgent(ShopAgent):
+    """The same agent, but it remembers its new orders, so we can tell the owner."""
+
+    def __init__(self, client, db):
+        super().__init__(client, db)
+        self.new_orders = []
+
+    def use_tool(self, name, args):
+        result = super().use_tool(name, args)
+        if name == "create_order" and "order_id" in result:
+            self.new_orders.append(result["order_id"])
+        return result
 
 
 class Chat(threading.Thread):
     """One customer. Each has his own agent, so nobody waits for another customer."""
 
-    def __init__(self, chat_id, telegram, gemini):
+    def __init__(self, chat_id, telegram, gemini, owner):
         super().__init__(daemon=True)
+        self.owner = owner
         self.chat_id = chat_id
         self.telegram = telegram
         self.gemini = gemini
@@ -78,7 +105,7 @@ class Chat(threading.Thread):
 
     def run(self):
         db = connect()
-        agent = ShopAgent(self.gemini, db)
+        agent = TelegramAgent(self.gemini, db)
         while True:
             try:
                 messages = self.next_messages()
@@ -96,13 +123,16 @@ class Chat(threading.Thread):
                 answer = PROBLEM
             done.set()
             self.telegram.send(self.chat_id, answer)
+            while agent.new_orders:  # also when Gemini failed after saving the order
+                self.owner.new_order(agent.new_orders.pop(0))
         db.close()
 
 
 class Bot:
-    def __init__(self, telegram, gemini):
+    def __init__(self, telegram, gemini, owner):
         self.telegram = telegram
         self.gemini = gemini
+        self.owner = owner
         self.chats = {}
         self.used = Counter()  # messages per customer per day
 
@@ -112,6 +142,11 @@ class Bot:
             return  # do not answer inside groups
         chat_id = message["chat"]["id"]
         text = message.get("text", "").strip()
+        if text == "/id":  # the owner needs this number once, for the .env file
+            self.telegram.send(chat_id, f"Your Telegram ID: {chat_id}")
+            return
+        if chat_id == self.owner.id and self.owner.command(text):
+            return
         today = (chat_id, time.strftime("%Y-%m-%d"))
         self.used[today] += 1
         if self.used[today] > DAILY_LIMIT:
@@ -127,7 +162,7 @@ class Bot:
             self.telegram.send(chat_id, TOO_LONG)
         else:
             if chat_id not in self.chats or not self.chats[chat_id].is_alive():
-                self.chats[chat_id] = Chat(chat_id, self.telegram, self.gemini)
+                self.chats[chat_id] = Chat(chat_id, self.telegram, self.gemini, self.owner)
                 self.chats[chat_id].start()
             self.chats[chat_id].inbox.put(text)
 
@@ -140,8 +175,13 @@ class Bot:
                 continue
             for update in updates:
                 after = update["update_id"] + 1
-                if "message" in update:
-                    self.handle(update["message"])
+                try:
+                    if "message" in update:
+                        self.handle(update["message"])
+                    elif "callback_query" in update:
+                        self.owner.press(update["callback_query"])
+                except Exception as problem:  # one bad message must not close the shop
+                    print(f"Bot problem: {type(problem).__name__}: {problem}")
 
 
 if __name__ == "__main__":
@@ -153,9 +193,13 @@ if __name__ == "__main__":
     me = telegram.call("getMe")
     if me is None:
         raise SystemExit("Telegram did not accept the token. Check it in the .env file.")
+    owner_id = os.getenv("OWNER_ID", "").strip()
+    owner = Owner(telegram, int(owner_id) if owner_id.isdigit() else None)
     print(f"{SHOP_NAME} is open at https://t.me/{me['username']}  (Ctrl + C to close)")
+    if not owner.id:
+        print("OWNER_ID is missing. Send /id to the bot, then add the number to the .env file.")
     try:
-        bot = threading.Thread(target=Bot(telegram, make_client()).run, daemon=True)
+        bot = threading.Thread(target=Bot(telegram, make_client(), owner).run, daemon=True)
         bot.start()
         while bot.is_alive():
             time.sleep(1)  # keeps Ctrl + C working
