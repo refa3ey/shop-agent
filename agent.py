@@ -6,11 +6,15 @@ from google import genai
 from google.genai import errors, types
 
 from database import connect
-from tools import SHIPPING, create_order, quote_order, search_products
+from sizes import add_fit, prepare, suggest_size
+from tools import SHIPPING, clean_phone, create_order, quote_order, search_products, words
 
 SHOP_NAME = "Demo Shop"  # change both names for each client
 SHOP_NAME_AR = "ديمو شوب"
 MODEL = "gemini-3.5-flash-lite"  # free: about 500 requests a day. Paid clients: "gemini-3.6-flash"
+
+DELIVERY = "; ".join(f"{price} EGP to " + ", ".join(place for place in SHIPPING if SHIPPING[place] == price)
+                     for price in sorted(set(SHIPPING.values())))
 
 RULES = f"""You are the sales assistant of {SHOP_NAME}, an online clothing shop in Egypt.
 
@@ -27,7 +31,19 @@ FACTS
 - Never guess, and never promise a discount. If you do not know something, say so.
 - Never promise anything that is not written here, like a phone call, a delivery date or a return.
 - If an item is sold out, say so and offer another size or color that is in stock, with its price.
-- You cannot send pictures, so do not offer to show anything.
+- If the shop does not have a color or size at all, say that. Do not call it sold out.
+- You cannot send pictures. Never ask if he wants to see an item, ask if he wants to order it.
+- Never say when an order arrives, not even "soon".
+- Delivery is only inside Egypt: {DELIVERY}.
+- Payment is cash on delivery. The shop does not take cards.
+
+SIZES
+- If he does not know his size, ask for his height and weight, then use suggest_size.
+  Never guess a size yourself.
+- When you ask for a size, tell him you can find it from his height and weight.
+- Every product fits in its own way. If he asks how it fits, use the "fit" from search_products,
+  which the shop owner wrote. If there is no "fit", do not guess.
+- Never comment on his body or his weight. Only talk about the size.
 
 ORDERS
 1. Find the exact item: product, color, size and quantity.
@@ -35,7 +51,7 @@ ORDERS
 3. Ask for the name, phone number and full address.
 4. Repeat the items, address and total with delivery, and ask the customer to confirm.
 5. Use create_order only after the customer says yes. Then give the order number.
-Payment is cash on delivery.
+If he changes something before that, use quote_order again. If he changes his mind, say it is no problem.
 
 STYLE
 - Keep it short and friendly, like a chat message. No tables, and never show item codes.
@@ -47,10 +63,10 @@ OWNER_RULES = """
 
 THE OWNER
 - Use call_owner when the customer is angry, asks for a real person, has a problem with an order,
-  wants to return, exchange, cancel or change an order, asks where his order is, wants more than
-  10 pieces of an item, or asks something about the shop that you do not know.
+  wants to return, exchange, cancel or change an order that already has a number, asks where his
+  order is, wants more than 10 pieces of an item, or asks something about the shop that you do not know.
 - Do not use it for questions that are not about the shop, or when he only asks for a discount.
-- After you use it, say one short, kind sentence. Do not try to solve the problem yourself."""
+- Do not try to solve the problem yourself. The code writes the answer to the customer."""
 
 ARABIC = "Write your whole reply in simple Egyptian Arabic."
 ENGLISH = """Write your whole reply in English, even if earlier replies were in Arabic.
@@ -64,8 +80,8 @@ DEPOSIT_MESSAGE = {
              "We ship it when the deposit arrives, and you pay the other {cash} EGP in cash on delivery.",
 }
 OWNER_MESSAGE = {
-    ARABIC: "بلغت صاحب المحل، وهيرد عليك هنا بنفسه. لو عندك تفاصيل أو صور، ابعتها هنا.",
-    ENGLISH: "I told the shop owner, and he will answer you here himself. "
+    ARABIC: "وصلتني رسالتك وبلغت صاحب المحل، وهيرد عليك هنا بنفسه. لو عندك تفاصيل أو صور، ابعتها هنا.",
+    ENGLISH: "Thanks for telling me. I passed this to the shop owner, and he will answer you here himself. "
              "If you have more details or photos, send them here.",
 }
 
@@ -95,6 +111,9 @@ def describe(name, description, properties, required):
 TOOLS = types.Tool(function_declarations=[
     describe("search_products", "Find products with their price and stock. Leave all empty to see everything.",
              {"product": TEXT, "color": TEXT, "size": TEXT}, []),
+    describe("suggest_size", "Find the right size of one product from the customer's height and weight.",
+             {"product": TEXT, "height_cm": {"type": "number"}, "weight_kg": {"type": "number"}},
+             ["product", "height_cm"]),
     describe("quote_order", "Check the stock and get the total price with delivery.",
              {"items": ITEMS, "governorate": GOVERNORATE}, ["items", "governorate"]),
     describe("create_order", "Save the order. Only after the customer confirmed the total.",
@@ -104,9 +123,21 @@ TOOLS = types.Tool(function_declarations=[
 
 CALL_OWNER = types.Tool(function_declarations=[
     describe("call_owner", "Pass this chat to the shop owner, a real person.",
-             {"reason": {"type": "string", "description": "What the customer needs, one short sentence in Arabic"}},
+             {"reason": {"type": "string", "description": "جملة قصيرة بالعربي: العميل عايز إيه بالظبط، بنفس الأرقام اللي كتبها"}},
              ["reason"]),
 ])
+
+
+YES = set(words("yes yep yeah ok okay sure confirm confirmed correct go aywa tamam mashy "
+                "أيوه أيوا اه نعم تمام موافق أكد ماشي اوك اوكي تم صح يلا"))
+NO = set(words("no not don't dont wait stop لا مش استنى غير بلاش"))
+
+
+def is_yes(message):
+    """True for a clear yes, like "ok" or "أيوه تمام". A message with numbers is an address or a change."""
+    found = set(words(message))
+    return len(found) <= 8 and not re.search(r"\d", message) and not found & NO and (
+        bool(found & YES) or "👍" in message)
 
 
 def pick_language(message, current):
@@ -124,12 +155,14 @@ class ShopAgent:
     def __init__(self, client, db, has_owner=False):
         self.client = client
         self.db = db
+        prepare(db)  # the size tables
         self.rules = RULES + (OWNER_RULES if has_owner else "")
         self.tools = [TOOLS, CALL_OWNER] if has_owner else [TOOLS]
         self.needs_owner = ""  # why the owner should take this chat
         self.history = []
         self.offer = None  # the last basket we gave a price for
         self.offer_is_new = False  # True until the customer has seen that price
+        self.message = ""  # what the customer just wrote
         self.language = None
         self.extra = ""  # a message the code adds under Gemini's reply
 
@@ -139,9 +172,11 @@ class ShopAgent:
             if name == "call_owner":
                 self.needs_owner = args["reason"]
                 self.add_extra(OWNER_MESSAGE[self.language])
-                return {"done": "The code tells the customer that the owner will answer him here."}
+                return {"done": True}
             if name == "search_products":
-                return {"products": search_products(self.db, **args)}
+                return {"products": add_fit(self.db, search_products(self.db, **args))}
+            if name == "suggest_size":
+                return suggest_size(self.db, **args)
             basket = (args["governorate"], sorted((i["sku"], int(i["quantity"])) for i in args["items"]))
             if name == "quote_order":
                 result = quote_order(self.db, **args)
@@ -152,6 +187,9 @@ class ShopAgent:
                 if basket != self.offer or self.offer_is_new:
                     return {"error": "No new order was saved. Use quote_order, tell the customer "
                                      "the total, and wait for a yes."}
+                if clean_phone(args["phone"]) and not is_yes(self.message):  # only a clear yes saves an order
+                    return {"error": "Not saved, he did not confirm yet. Repeat the items, the address and "
+                                     "the total, and ask him to answer with yes (in Arabic: أيوه)."}
                 result = create_order(self.db, **args)
                 if "error" not in result:
                     self.offer = None  # the same order cannot be saved twice
@@ -181,7 +219,7 @@ class ShopAgent:
         """Return the full answer to the customer's message."""
         answer = self.ask_gemini(message, show_tools)
         if self.extra:
-            answer += "\n\n" + self.extra
+            answer = f"{answer}\n\n{self.extra}".strip()
             self.history.append(types.Content(role="model", parts=[types.Part(text=self.extra)]))
             self.extra = ""
         return answer
@@ -197,6 +235,7 @@ class ShopAgent:
 
     def ask_gemini(self, message, show_tools):
         """Send the message to Gemini, run the tools it asks for, and return its answer."""
+        self.message = message
         self.offer_is_new = False  # he has seen the last price and is answering it
         self.language = pick_language(message, self.language)
         config = types.GenerateContentConfig(
@@ -224,6 +263,8 @@ class ShopAgent:
                 results.append(types.Part(function_response=types.FunctionResponse(
                     id=call.id, name=call.name, response=result)))
             self.history.append(types.Content(role="user", parts=results))
+            if self.needs_owner:
+                return ""  # the owner answers now, so Gemini cannot promise anything for him
         return "Sorry, I didn't get that. Can you say it another way? / معلش، ممكن توضح أكتر؟"
 
 

@@ -3,6 +3,7 @@ import re
 import time
 
 from database import connect
+from sizes import SizeHelper
 from stock import LOW
 
 # What the owner can do with an order in each status
@@ -26,7 +27,8 @@ STATUS = {
 ASK_FIRST = ("refused", "cancelled")  # these need a second tap, because a mistake is hard to fix
 HANDOFF_TIME = 12 * 60 * 60  # seconds without a message, then the bot answers this customer again
 BOT_IS_BACK = "رجعت معاك 👋 أقدر أساعدك في إيه؟\nI'm back 👋 How can I help you?"
-COMMANDS = {"stock": "اللي خلص واللي قرب يخلص", "orders": "الطلبات المفتوحة", "report": "تقرير آخر 7 أيام"}
+COMMANDS = {"stock": "اللي خلص واللي قرب يخلص", "orders": "الطلبات المفتوحة", "report": "تقرير آخر 7 أيام",
+            "sizes": "مقاسات المنتجات"}
 
 
 def set_status(db, order_id, new):
@@ -133,6 +135,7 @@ class Owner:
         self.id = owner_id
         self.handoffs = {}  # customers the owner talks to himself: chat number -> time of the last message
         if self.id:
+            self.sizes = SizeHelper(telegram, owner_id)
             self.telegram.call("setMyCommands", scope={"type": "chat", "chat_id": self.id},
                                commands=[{"command": c, "description": d} for c, d in COMMANDS.items()])
 
@@ -152,13 +155,20 @@ class Owner:
         self.telegram.send(self.id, text, order_buttons(order_id, status))
 
     def command(self, text):
-        """Answer /stock, /orders and /report. Returns False for any other message."""
+        """Answer his commands, and his answers about sizes. Returns False for any other message."""
         name = text.lstrip("/")
+        if text == "/start":
+            self.sizes.now = None
+        if text and not text.startswith("/") and self.sizes.now:
+            self.sizes.answer(text)
+            return True
         if not text.startswith("/") or name not in COMMANDS:
             return False
         db = connect()
         if name == "stock":
             self.telegram.send(self.id, stock_text(db))
+        elif name == "sizes":
+            self.sizes.menu(db)
         elif name == "report":
             self.telegram.send(self.id, report_text(db))
         else:
@@ -223,6 +233,10 @@ class Owner:
         if action == "release":
             self.release(order_id, query)
             return order_id
+        if action.startswith("sizes"):
+            note = self.sizes.press(action, order_id)
+            self.telegram.call("answerCallbackQuery", callback_query_id=query["id"], text=note)
+            return
         db = connect()
         text, status = order_card(db, order_id)
         if action.startswith("ask_") and action[4:] in MOVES.get(status, ()):
